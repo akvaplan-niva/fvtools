@@ -14,7 +14,7 @@ from uuid import uuid4
 
 from time import gmtime, strftime
 
-from datetime import datetime
+from datetime import datetime, timedelta
 
 # fvtools
 from fvtools.interpolators import vertical_interpolation as vi
@@ -23,8 +23,8 @@ from fvtools.grid.fvcom_grd import FVCOM_grid, NEST_grid
 from fvtools.interpolators.roms_interpolators import N4ROMSNESTING, LinearInterpolation
 from fvtools.setup.nesting.grid.matchtopo import MatchTopo
 from fvtools.grid.roms_grid import (
-    get_roms_grid, get_roms_time_variable, NoAvailableData,
-    RomsDownloader, ROMSTimeStep,
+    get_roms_grid, open_roms_dataset, read_roms_datetimes, NoAvailableData,
+    IMRHistoryS3, RomsDownloader, ROMSTimeStep,
 )
 from fvtools.util.thredds_io import retry_read
 
@@ -57,7 +57,9 @@ def main(fvcom_grd,
                  - 'NKv3H' hincast NorKyst version 3 stored at metno thredds
                  - 'H-NS' or 'D-NS' for hourly values or daily averages from NorShelf-2.4km
                  - 'IMR-NF' NorFjords-160 data from the IMR.
-                 - 'IMR-NKv3' NorKyst version 3 downloaded from the institute of marine research AWS S3 storage
+                 - 'IMR-NKv3' NorKyst from local storage
+                 - 'IMR-NK-S3' NorKyst history directly from HI S3
+                 - a configured ROMS reader, e.g. IMRNorFjordsS3(s3_prefix)
 
     weights    - tuple giving the weight interval for the nest nodes and cells. By default, weights = [2.5e-4, 2.5e-5].
     nprocs     - Number of processes to use when downloading (set equal to None to use all available cores)
@@ -132,7 +134,7 @@ def _publish_nesting_file(outfile, NEST, mother, time, latlon, epsg,
 # ===============================================================================================
 #                                        fileList
 # ===============================================================================================
-def make_fileList(start, stop, ROMS):
+def make_fileList(start, stop, ROMS, *, require_daily_coverage=True):
     '''
     Link points in time to files.
     input format: datetime
@@ -140,22 +142,57 @@ def make_fileList(start, stop, ROMS):
     The filelist is used to decide what files to use when forecasts are available, and implicitly
     to "remember" what files are available in case of server downtime during the later interpolation step.
     '''
-    # List of dates to look for files
-    # ----
     dates = pd.date_range(start, stop)
+    s3 = isinstance(ROMS, IMRHistoryS3)
+    if s3 and len(dates) == 0:
+        raise NoAvailableData('We did not find data for your period of interest')
 
-    # Initialize some arrays we will be appending to
-    # ----
-    time  = np.empty(0); path  = []; index = []; file = []
+    if s3:
+        # A history file can span midnight. List intersecting objects once,
+        # then select the requested UTC days using the actual record times.
+        start = dates[0].normalize().to_pydatetime()
+        stop = dates[-1].normalize().to_pydatetime() + timedelta(days=1)
+        files = ROMS.files_between(start, stop)
+    else:
+        files = _daily_roms_files(dates, ROMS)
 
-    # See where the files are available, create a list referencing files and indices to timestamps
-    # ----
+    latest = {}
+    covered_days = set()
+    for file in files:
+        print(f'  - checking: {file}')
+        with open_roms_dataset(file, opener=netCDF4.Dataset) as d:
+            t_roms = np.atleast_1d(read_roms_datetimes(d))
+        indices = np.arange(t_roms.size)
+        if s3:
+            keep = (t_roms >= start) & (t_roms < stop)
+            t_roms, indices = t_roms[keep], indices[keep]
+            covered_days.update(t.date() for t in t_roms)
+        if not t_roms.size:
+            continue
+        t_fvcom = np.atleast_1d(netCDF4.date2num(t_roms, units='days since 1858-11-17 00:00:00'))
+        if not np.isfinite(t_fvcom).all():
+            raise ValueError('ROMS file list contains non-finite timestamps')
+        # Keep the last file occurrence at an overlapping timestamp.
+        latest.update((float(t), (file, int(k))) for t, k in zip(t_fvcom, indices))
+
+    if not latest:
+        raise NoAvailableData('We did not find data for your period of interest')
+    if s3 and require_daily_coverage:
+        missing = [str(date.date()) for date in dates if date.date() not in covered_days]
+        if missing:
+            raise NoAvailableData('No HI ROMS records on ' + ', '.join(missing))
+
+    ordered = sorted(latest)
+    return (np.asarray(ordered, dtype=np.float64),
+            [latest[t][0] for t in ordered],
+            [latest[t][1] for t in ordered])
+
+
+def _daily_roms_files(dates, ROMS):
     for date in dates:
-        # Pause two second to avoid being stopped
+        # Space out THREDDS probes and retry incomplete daily files.
         time_module.sleep(2)
-        # NorKyst.test_ncfile may mask DAP errors as NoAvailableData.
-        # Retry the whole probe rather than silently omitting a day.
-        file = retry_read(
+        yield retry_read(
             lambda: ROMS.test_day(date),
             max_retries=5, retry_delay=30,
             classifier=lambda exc: isinstance(exc, NoAvailableData),
@@ -163,35 +200,6 @@ def make_fileList(start, stop, ROMS):
             failure_message=f'Could not verify NorKyst file for {date}; no day was skipped',
             log_prefix=f'  - NorKyst day check for {date}',
         )
-
-        print(f'  - checking: {file}')
-        with netCDF4.Dataset(file) as d:
-            source_time = get_roms_time_variable(d)
-            t_roms = netCDF4.num2date(
-                source_time[:], units=source_time.units,
-                only_use_cftime_datetimes=False,
-            )
-            t_fvcom = np.atleast_1d(netCDF4.date2num(t_roms, units='days since 1858-11-17 00:00:00'))
-
-        # Append the timesteps, paths and indices to a fileList
-        # ----
-        time     = np.append(time, t_fvcom)
-        path     = path + [file]*len(t_fvcom)
-        index.extend(list(range(len(t_fvcom))))
-
-    if len(index)==0:
-        raise NoAvailableData('We did not find data for your period of interest')
-
-    # Files may overlap *and* contain out-of-order forecasts. The reverse
-    # scan used previously discarded valid intermediate timesteps after overlap.
-    # Keep the last file occurrence for duplicate timestamps, as before.
-    if not np.isfinite(time).all():
-        raise ValueError('ROMS file list contains non-finite timestamps')
-    latest = {float(t): (p, int(k)) for t, p, k in zip(time, path, index)}
-    ordered = sorted(latest)
-    return (np.asarray(ordered, dtype=np.float64),
-            [latest[t][0] for t in ordered],
-            [latest[t][1] for t in ordered])
 
 # --------------------------------------------------------------------------------------
 #                             Grid and interpolation objects

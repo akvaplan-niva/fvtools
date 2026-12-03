@@ -5,11 +5,14 @@ backend. Never connects to THREDDS; no real external files are opened.
 """
 import ast
 from contextlib import contextmanager
+from functools import partial
 from pathlib import Path
 from types import SimpleNamespace
 
 import numpy as np
 import pytest
+
+from fvtools.grid.roms_grid import open_roms_dataset, read_roms_values
 
 from fvtools.util.thredds_io import (
     SourcePool, is_retryable_netcdf_error, source_dataset, retry_read,
@@ -26,6 +29,8 @@ def _compile_reader(dataset_factory):
     # A genuine extracted class avoids importing cartopy, OPeNDAP or other
     # grid modules, and still tests the methods that were actually patched.
     env = {
+        'open_roms_dataset': partial(open_roms_dataset, opener=dataset_factory),
+        'read_roms_values': read_roms_values,
         'Dataset': dataset_factory,
         'np': np,
         'contextmanager': contextmanager,
