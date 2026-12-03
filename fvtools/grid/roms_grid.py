@@ -5,6 +5,9 @@ from contextlib import contextmanager
 import numpy as np
 import time as time_mod
 import os
+import re
+import netCDF4
+import xarray as xr
 
 from datetime import datetime, timedelta
 from functools import cached_property
@@ -13,11 +16,41 @@ from dataclasses import dataclass, field
 from .roms.cropper_roms import ROMSCropper
 from .roms.source_adapter import NATIVE_ROMS, NORKYST_V3_HINDCAST
 from .roms.coastal_mask import probe_hindcast_wet_crop
+from .roms.s3_source import S3Dataset, history_objects
 
 from fvtools.util.thredds_io import is_retryable_netcdf_error
 from fvtools.util.thredds_io import SourcePool
 from fvtools.util.thredds_io import source_dataset
 from fvtools.util.thredds_io import retry_read
+
+
+def open_roms_dataset(path, mode=None, *, opener=None):
+    """Open native NetCDF/OPeNDAP paths or HI S3 objects for reading."""
+    if isinstance(path, str) and path.startswith('s3://'):
+        return S3Dataset(path)
+    if opener is None:
+        opener = Dataset
+    return opener(path) if mode is None else opener(path, mode)
+
+
+def read_roms_values(variable, key):
+    """Materialize only the requested slice, with common missing-value semantics."""
+    selected = variable[key]
+    if isinstance(selected, xr.DataArray):
+        # Interpolation consumes NumPy arrays with positional axes and masks.
+        return selected.to_masked_array(copy=False)
+    return selected
+
+
+def read_roms_datetimes(nc, key=slice(None)):
+    clock = get_roms_time_variable(nc)
+    values = read_roms_values(clock, key)
+    if np.ma.getmaskarray(values).any() or not np.isfinite(values).all():
+        raise ValueError('ROMS time axis contains missing or non-finite records')
+    return netCDF4.num2date(values, units=clock.units,
+                           calendar=getattr(clock, 'calendar', 'standard'),
+                           only_use_cftime_datetimes=False)
+
 
 def get_roms_time_variable(nc):
     """Get the time axis of operational or hindcast ROMS NetCDF files.
@@ -32,15 +65,25 @@ def get_roms_time_variable(nc):
     raise ValueError("ROMS source has neither 'ocean_time' nor 'time'")
 
 
-def get_roms_grid(mother, projection = None):
+def get_roms_grid(mother, projection=None, *, configuration=None):
     '''
     Returns a ROMS object for the mother model of question
     - we currently have readers for NorShelf (mother=NS) and the MET NorKyst models (NKv2 and NKv3).
 
     NorKyst is a 800 m grid spacing ROMS model intended for Norway-scale fjord studies. NorShelf is a data assimilated
     ROMS model often used for SAR operational forecasting and other outside-of-the-coast applications.
+
+    Use 'IMR-NK-S3' for HI's NorKyst history, or 'IMR-NF-S3' with a
+    NorFjords configuration such as 'A01_v3'. A configured ROMSbase
+    instance can also be passed as mother.
     '''
-    if mother == 'D-NS':
+    if configuration is not None and mother != 'IMR-NF-S3':
+        raise InputError('configuration is only used with IMR-NF-S3')
+
+    if isinstance(mother, ROMSbase):
+        ROMS = mother
+
+    elif mother == 'D-NS':
         ROMS = NorShelf(avg = True)
 
     elif mother == 'H-NS':
@@ -57,6 +100,12 @@ def get_roms_grid(mother, projection = None):
 
     elif mother == 'IMR-NF':
         ROMS = IMRNorFjords()
+
+    elif mother in ('IMR-NK-S3', 'IMR-NKv3-S3'):
+        ROMS = IMRNorKystS3()
+
+    elif mother == 'IMR-NF-S3':
+        ROMS = IMRNorFjordsS3(configuration)
 
     else:
         raise InputError(f'{mother=} is not a valid option. See docstring for more info.')
@@ -181,17 +230,11 @@ class ROMSbase(ROMSdepths, ROMSCropper):
         self.ybounds = ybounds
         self.offset  = offset
 
-        if date is not None:
-            try:
-                path = self.test_day(date)
-            except:
-                raise ValueError(f'Could not find a valid {self} file for {date}')
-
-        else:
-            try:
-                path = self.test_day(datetime.now())
-            except:
-                raise ValueError(f'Could not find a valid {self} file for {datetime.now()}')
+        date = datetime.now() if date is None else date
+        try:
+            path = self.test_day(date)
+        except Exception as exc:
+            raise ValueError(f'Could not find a valid {self} file for {date}: {exc}') from exc
 
         # Load grid positions
         self.load_grid_from_nc(path)
@@ -210,21 +253,18 @@ class ROMSbase(ROMSdepths, ROMSCropper):
             'lon_rho', 'lat_rho', 
             'lat_u', 'lat_v', 
             'lon_u', 'lon_v',
-            'h', 'angle', 
-            'Cs_r', 's_rho', 
-            'Cs_w', 's_w', 
-            'hc',
-            'Vstretch'
-            ]
-        with Dataset(path, 'r') as ncdata:
-            for load in load_position_fields:
-                try:
-                    setattr(self, load, ncdata.variables.get(load)[:])
-                except:
-                    if load == 'Vstretch':
-                        setattr(self, load, ncdata.variables.get('Vstretching')[:])
-                    else:
-                        raise TypeError(f'{load} is not available in {path}.')
+            'h', 'angle',
+            'Cs_r', 's_rho',
+            'Cs_w', 's_w',
+            'hc', 'Vstretch',
+        ]
+        with open_roms_dataset(path, 'r') as ncdata:
+            for name in load_position_fields:
+                source = 'Vstretching' if name == 'Vstretch' and name not in ncdata.variables else name
+                if source not in ncdata.variables:
+                    raise TypeError(f'{source} is not available in {path}.')
+                # Ellipsis selects a whole variable, including scalar metadata.
+                setattr(self, name, read_roms_values(ncdata.variables[source], Ellipsis))
 
             self.h_rho = self.__dict__.pop('h')
 
@@ -232,7 +272,8 @@ class ROMSbase(ROMSdepths, ROMSCropper):
             # some water points as 1.0000038, which a plain bool() would count as land
             load_mask = ['u', 'v', 'rho']
             for load in load_mask:
-                setattr(self, f'{load}_mask', np.round(np.asarray(ncdata.variables.get(f'mask_{load}')[:])) == 0)
+                mask = read_roms_values(ncdata.variables[f'mask_{load}'], slice(None))
+                setattr(self, f'{load}_mask', np.round(np.asarray(mask)) == 0)
 
     def get_x_y_z(self):
         '''
@@ -588,6 +629,73 @@ class IMRNorFjords(ROMSbase):
             ncfiles.extend([dr+'/'+fil for fil in stuff if '.nc' in fil])
         return ncfiles
 
+class IMRHistoryS3(ROMSbase):
+    """Use the native ROMS grid with year-partitioned HI history objects."""
+
+    def __init__(self, s3_prefix, filename_prefix):
+        self.s3_prefix = s3_prefix
+        self.filename_prefix = filename_prefix
+        self._objects_by_year = {}
+
+    def files_between(self, start, stop):
+        """Find daily history objects intersecting [start, stop)."""
+        if stop <= start:
+            raise ValueError('The end of the ROMS search must follow its start')
+        # January 1 at 00:00 can be stored in the file opened on December 31.
+        first_year = (start - timedelta(days=1)).year
+        last_year = (stop - timedelta(microseconds=1)).year
+        matches = []
+        for year in range(first_year, last_year + 1):
+            if year not in self._objects_by_year:
+                self._objects_by_year[year] = tuple(
+                    history_objects(f'{self.s3_prefix}/{year}', self.filename_prefix))
+            matches.extend(obj for obj in self._objects_by_year[year]
+                           if obj[1] >= start and obj[0] < stop)
+        if not matches:
+            raise NoAvailableData(f'No HI history objects in {self.s3_prefix} for {start} to {stop}')
+        # Give a later starting file precedence at overlapping timestamps.
+        return [path for _, _, path in sorted(matches)]
+
+    def test_day(self, date):
+        start = datetime(date.year, date.month, date.day)
+        stop = start + timedelta(days=1)
+        for path in reversed(self.files_between(start, stop)):
+            with open_roms_dataset(path) as nc:
+                # Filenames narrow the search. The clock identifies usable records.
+                times = read_roms_datetimes(nc)
+                if np.any((times >= start) & (times < stop)):
+                    return path
+        raise NoAvailableData(f'No HI ROMS records on {start.date()} in {self.s3_prefix}')
+
+
+class IMRNorKystS3(IMRHistoryS3):
+    """NorKyst history files in HI's S3 archive."""
+
+    def __init__(self):
+        super().__init__('s3://osea-roms/Norkyst/his', 'norkyst_800m_his.nc4_')
+
+    def __str__(self):
+        return 'Havforskningsinstituttet NorKyst history (S3)'
+
+
+class IMRNorFjordsS3(IMRHistoryS3):
+    """NorFjords history files for a named configuration such as A01_v3."""
+
+    def __init__(self, configuration):
+        if isinstance(configuration, str):
+            configuration = configuration.removesuffix('/')
+        if not isinstance(configuration, str) or not re.fullmatch(
+                r'[A-Za-z0-9][A-Za-z0-9_-]*', configuration):
+            raise InputError("Choose a NorFjords configuration such as 'A01_v3'")
+        self.configuration = configuration
+        # All configurations share a filename pattern. Their folders identify
+        # distinct ROMS grids and must be selected before looking up any dates.
+        super().__init__(f's3://osea-roms/Norfjords/{configuration}/his', 'norfjords_160m_his.nc4_')
+
+    def __str__(self):
+        return f'Havforskningsinstituttet NorFjords {self.configuration} history (S3)'
+
+
 # Methods for downloading data from a ROMS output file and preparing them to be interpolated to FVCOM
 class RomsDownloader:
     '''
@@ -597,7 +705,7 @@ class RomsDownloader:
     @staticmethod
     def _is_retryable_roms_io_error(exc):
         """Same bounded classification as MetCoOp: DAP/curl are transient."""
-        return is_retryable_netcdf_error(exc)
+        return not isinstance(exc, PermissionError) and is_retryable_netcdf_error(exc)
 
     @contextmanager
     def reuse_roms_datasets(self):
@@ -608,7 +716,7 @@ class RomsDownloader:
         """
         if getattr(self, '_roms_reader_cache', None) is not None:
             raise RuntimeError('Nested ROMS Dataset reuse scopes are not supported')
-        pool = SourcePool(Dataset, max_open=1, mode=None)
+        pool = SourcePool(open_roms_dataset, max_open=1, mode=None)
         self._roms_reader_cache = pool
         try:
             yield self
@@ -620,7 +728,7 @@ class RomsDownloader:
     def _roms_dataset(self, filepath):
         """Use the shared connection context, with damage-aware eviction."""
         pool = getattr(self, '_roms_reader_cache', None)
-        with source_dataset(filepath, Dataset, pool=pool,
+        with source_dataset(filepath, open_roms_dataset, pool=pool,
                             classifier=self._is_retryable_roms_io_error) as nc:
             yield nc
 
@@ -652,37 +760,43 @@ class RomsDownloader:
             return adapter.field(logical) if adapter is not None else logical
 
         with self._roms_dataset(filepath) as nc:
+            def read(logical, key):
+                return read_roms_values(nc[field(logical)], key)
+
             for var in variables:
                 if var not in supported:
                     raise InputError(f'The variable: "{var}" is not supported by RomsDownloader')
 
             rho = (slice(self.N4.m_ri, self.N4.x_ri + 1),
                    slice(self.N4.m_rj, self.N4.x_rj + 1))
-            u_slice = (slice(self.N4.m_ui, self.N4.x_ui + 1),
-                       slice(self.N4.m_uj, self.N4.x_uj + 1))
-            v_slice = (slice(self.N4.m_vi, self.N4.x_vi + 1),
-                       slice(self.N4.m_vj, self.N4.x_vj + 1))
+            # Hydrography-only restarts carry just the rho crop.
+            if 'u' in variables or 'ua' in variables:
+                u_slice = (slice(self.N4.m_ui, self.N4.x_ui + 1),
+                           slice(self.N4.m_uj, self.N4.x_uj + 1))
+            if 'v' in variables or 'va' in variables:
+                v_slice = (slice(self.N4.m_vi, self.N4.x_vi + 1),
+                           slice(self.N4.m_vj, self.N4.x_vj + 1))
             level = slice(None) if sigma is None else sigma
 
             if 'salt' in variables:
-                timestep.salt = nc[field('salt')][(index_here, level, *rho)]
+                timestep.salt = read('salt', (index_here, level, *rho))
             if 'temp' in variables:
-                timestep.temp = nc[field('temp')][(index_here, level, *rho)]
+                timestep.temp = read('temp', (index_here, level, *rho))
             if 'zeta' in variables:
-                timestep.zeta = nc[field('zeta')][(index_here, *rho)]
+                timestep.zeta = read('zeta', (index_here, *rho))
             if 'u' in variables:
-                timestep.u = nc[field('u')][(index_here, slice(None), *u_slice)]
+                timestep.u = read('u', (index_here, slice(None), *u_slice))
             if 'v' in variables:
-                timestep.v = nc[field('v')][(index_here, slice(None), *v_slice)]
+                timestep.v = read('v', (index_here, slice(None), *v_slice))
 
             if 'ua' in variables:
                 if field('ubar') in nc.variables:
-                    timestep.ua = nc[field('ubar')][(index_here, *u_slice)]
+                    timestep.ua = read('ubar', (index_here, *u_slice))
                 else:
                     timestep.ua = np.sum(timestep.u * self.N4.cropped_dsigma_u, axis=0)
             if 'va' in variables:
                 if field('vbar') in nc.variables:
-                    timestep.va = nc[field('vbar')][(index_here, *v_slice)]
+                    timestep.va = read('vbar', (index_here, *v_slice))
                 else:
                     timestep.va = np.sum(timestep.v * self.N4.cropped_dsigma_v, axis=0)
 

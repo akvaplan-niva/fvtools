@@ -166,7 +166,41 @@ MET Norway does _not_ guarantee data is continuous in time. We must keep the tid
 - `NKv3` — operational NorKyst v3 forecast (staggered ROMS C-grid)
 - `NKv3-hindcast` or `NKv3H` — NorKyst v3 hindcast (collocated lon/lat grid)
 - `H-NS` and `D-NS` — hourly/daily NorShelf
-- `IMR-NF` — IMR NorFjords
+- `IMR-NF` — local HI NorFjords archive
+- `IMR-NK-S3` — NorKyst history directly from HI S3
+- `IMR-NF-S3` — NorFjords history directly from HI S3 for a selected subdomain
+
+Use your HI S3 credentials through the standard AWS credential chain. For
+example, configure a named AWS profile and set `AWS_PROFILE` before starting
+Python or Jupyter. The reader connects to `https://s3.hi.no` and needs
+permission to list the archive prefix and read its objects.
+
+```python
+from fvtools.grid.roms_grid import get_roms_grid
+from fvtools.setup.nesting import roms as roms_nest
+
+# NorKyst uses s3://osea-roms/Norkyst/his by default.
+roms_nest.main('M.npy', 'ngrd.npy', 'norkyst_nest.nc',
+               '2024-12-30', '2024-12-31', mother='IMR-NK-S3')
+
+# Use the configuration folder name shown in HI's S3 browser.
+norfjords = get_roms_grid('IMR-NF-S3', configuration='A01_v3')
+roms_nest.main('M.npy', 'ngrd.npy', 'norfjords_nest.nc',
+               '2026-09-26', '2026-09-27', mother=norfjords)
+```
+
+For `A01_v3`, the NorFjords reader looks under
+`s3://osea-roms/Norfjords/A01_v3/his/YYYY/` for objects such as
+`norfjords_160m_his.nc4_2026092601-2026092700`. Choose the configuration whose
+grid covers your FVCOM domain.
+
+The same `mother` values work in `fvtools.setup.initial.roms.main`. S3
+history files are selected from their filename intervals
+(`YYYYMMDDHH-YYYYMMDDHH`). The file list uses the timestamps actually stored
+in the NetCDF files and includes both requested UTC calendar days. The
+reader uses xarray and h5netcdf over S3 byte ranges. It reads static grid
+metadata at setup and slices the model fields before loading them. Actual
+traffic depends on the HDF5 chunk layout.
 
 Adding a ROMS reader to `fvtools.grid.roms_grid` can support other ROMS experiments.
 
