@@ -170,10 +170,29 @@ MET Norway does _not_ guarantee data is continuous in time. We must keep the tid
 - `IMR-NK-S3` — NorKyst history directly from HI S3
 - `IMR-NF-S3` — NorFjords history directly from HI S3 for a selected subdomain
 
-Use your HI S3 credentials through the standard AWS credential chain. For
-example, configure a named AWS profile and set `AWS_PROFILE` before starting
-Python or Jupyter. The reader connects to `https://s3.hi.no` and needs
-permission to list the archive prefix and read its objects.
+The readers use the standard AWS credential chain. Put the credentials issued
+for HI S3 in `~/.aws/credentials` (`%USERPROFILE%\.aws\credentials` on Windows).
+A `[default]` profile works automatically when no other credential source
+takes precedence. For a named profile such as `[hi]`, set `AWS_PROFILE=hi`
+in the shell that starts Python or Jupyter. In PowerShell, use
+`$env:AWS_PROFILE = 'hi'`. Credentials set through AWS access-key environment
+variables take precedence over the file. Set `AWS_SHARED_CREDENTIALS_FILE`
+if the file is elsewhere.
+
+The first file lookup contacts `https://s3.hi.no`. To check that the process
+can list the archive and read time metadata with its selected credentials:
+
+```python
+from datetime import datetime
+from fvtools.grid.roms_grid import get_roms_grid
+
+get_roms_grid('IMR-NK-S3').test_day(datetime(2024, 12, 30))
+```
+
+The locked `h5py` release may need a source build with Python 3.15 when using
+`uv`. On Ubuntu, install `libhdf5-dev` and `pkg-config` before syncing.
+On Windows, use the conda-forge packages in `env.yml` for Python 3.15 or
+use Python 3.14 with `uv` to install the prebuilt `h5py` wheel.
 
 ```python
 from fvtools.grid.roms_grid import get_roms_grid
