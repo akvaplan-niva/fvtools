@@ -11,7 +11,8 @@ from fvtools.util.kdtree import KDTree
 from fvtools.interpolators.barotropic import correct_fvcom_barotropic
 from fvtools.grid.fvcom_grd import FVCOM_grid
 from fvtools.grid.roms_grid import (
-    get_roms_grid, get_roms_time_variable, RomsDownloader, ROMSTimeStep,
+    get_roms_grid, open_roms_dataset, read_roms_datetimes, read_roms_values,
+    IMRHistoryS3, RomsDownloader, ROMSTimeStep,
 )
 from fvtools.interpolators.roms_interpolators import N4ROMS, LinearInterpolation
 
@@ -36,6 +37,7 @@ def main(restartfile=None, restart_date=None, fvcom_grid='M.npy', mother=None,
 
     mother       - 'NKv2' or 'NKv3' for NorKyst-800
                    'H-NS' for hourly- or 'D-NS' for daily averaged NorShelf 2.4km files
+                   'IMR-NK-S3' for NorKyst history or a configured ROMS reader such as IMRNorFjordsS3(s3_prefix)
     uv           - set True if you want to interpolate velocity fields to the mesh
     proj         - set projection, default: epsg:32633 (UTM33)
     '''
@@ -279,7 +281,7 @@ class Roms2FVCOMRestart(RomsDownloader, LinearInterpolation):
         read_timestep() instead of opening a second THREDDS connection.
         """
         with self._roms_dataset(self.path) as nc:
-            return nc['zeta'][self.index_here, :, :]
+            return read_roms_values(nc['zeta'], (self.index_here, slice(None), slice(None)))
 
     def download(self, variables=None, *, full_zeta=None):
         """Read and crop one ROMS timestep.
@@ -413,8 +415,11 @@ class Roms2FVCOMRestart(RomsDownloader, LinearInterpolation):
         '''
         with netCDF4.Dataset(self.restartfile) as nc:
             self._prepare_search()
+            # The S3 lookback can extend beyond the start of the archive.
+            # The exact restart timestamp still has to be present below.
+            options = {'require_daily_coverage': False} if isinstance(self.ROMS, IMRHistoryS3) else {}
             times, paths, indices = rn.make_fileList(
-                self.start_time, self.stop_time, self.ROMS)
+                self.start_time, self.stop_time, self.ROMS, **options)
             target = float(nc['time'][0])
 
         self.source_times = np.asarray(times, dtype=np.float64)
@@ -430,11 +435,8 @@ class Roms2FVCOMRestart(RomsDownloader, LinearInterpolation):
         self.indices = self.source_indices.tolist()
 
         if verbose:
-            with netCDF4.Dataset(self.path) as nc:
-                source_time = get_roms_time_variable(nc)
-                found_date = netCDF4.num2date(
-                    source_time[self.index_here], units=source_time.units,
-                )
+            with open_roms_dataset(self.path, opener=netCDF4.Dataset) as nc:
+                found_date = read_roms_datetimes(nc, self.index_here)
                 print(f'    - Found data for {found_date}')
 
     def _prepare_search(self, days = 2):

@@ -1,12 +1,14 @@
 """Offline regression tests; no THREDDS requests are made."""
 import ast
 from contextlib import contextmanager
+from functools import partial
 from pathlib import Path
 from types import SimpleNamespace
 
 import numpy as np
 import pytest
 
+from fvtools.grid.roms_grid import open_roms_dataset, read_roms_values
 from fvtools.util.thredds_io import (
     SourcePool, is_retryable_netcdf_error, source_dataset, retry_read,
 )
@@ -89,6 +91,8 @@ def reader(backend):
                and n.name == 'RomsDownloader')
     sleeps = []
     env = dict(np=np, contextmanager=contextmanager, Dataset=backend,
+               open_roms_dataset=partial(open_roms_dataset, opener=backend),
+               read_roms_values=read_roms_values,
                time_mod=SimpleNamespace(sleep=lambda seconds: sleeps.append(seconds)),
                InputError=ValueError,
                ROMSTimeStep=lambda idx: SimpleNamespace(index=idx),
