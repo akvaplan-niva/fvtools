@@ -10,7 +10,8 @@ import xarray as xr
 
 
 HI_S3_ENDPOINT = 'https://s3.hi.no'
-_HISTORY_INTERVAL = re.compile(r'(?P<start>[0-9]{10})-(?P<stop>[0-9]{10})')
+_HISTORY_NAME = re.compile(
+    r'(?P<series>.+?)(?:\.nc4?)?_(?P<start>[0-9]{10})-(?P<stop>[0-9]{10})(?:\.nc4?)?')
 
 
 def _filesystem():
@@ -20,8 +21,10 @@ def _filesystem():
                         config_kwargs={'s3': {'addressing_style': 'path'}})
 
 
-def history_objects(folder, filename_prefix):
-    """Yield (first hour, last hour, S3 URL) for one product and year."""
+def history_objects(folder, filename_prefix=None):
+    """Yield (first hour, last hour, series, S3 URL) for one archive folder."""
+    if filename_prefix is not None:
+        filename_prefix = filename_prefix.removesuffix('_').removesuffix('.nc4').removesuffix('.nc')
     try:
         objects = _filesystem().ls(folder, detail=True)
     except FileNotFoundError:
@@ -32,16 +35,17 @@ def history_objects(folder, filename_prefix):
         if entry['type'] != 'file':
             continue
         key = entry['name']
-        name = PurePosixPath(key).name
-        if not name.startswith(filename_prefix):
+        match = _HISTORY_NAME.fullmatch(PurePosixPath(key).name)
+        if match is None:
             continue
-        match = _HISTORY_INTERVAL.fullmatch(name.removeprefix(filename_prefix))
-        if match:
-            first = datetime.strptime(match['start'], '%Y%m%d%H')
-            last = datetime.strptime(match['stop'], '%Y%m%d%H')
-            if last < first:
-                raise ValueError(f'Reversed ROMS history interval in s3://{key}')
-            yield first, last, f's3://{key}'
+        series = match['series']
+        if filename_prefix is not None and series != filename_prefix:
+            continue
+        first = datetime.strptime(match['start'], '%Y%m%d%H')
+        last = datetime.strptime(match['stop'], '%Y%m%d%H')
+        if last < first:
+            raise ValueError(f'Reversed ROMS history interval in s3://{key}')
+        yield first, last, series, f's3://{key}'
 
 
 class S3Dataset:
@@ -67,6 +71,10 @@ class S3Dataset:
         # Use DataArrays so CF attributes such as units are available in the
         # same way as in netCDF4.Variable.
         return self._dataset
+
+    @property
+    def attrs(self):
+        return self._dataset.attrs
 
     def __getitem__(self, name):
         return self._dataset[name]

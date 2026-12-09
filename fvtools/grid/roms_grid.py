@@ -65,7 +65,77 @@ def get_roms_time_variable(nc):
     raise ValueError("ROMS source has neither 'ocean_time' nor 'time'")
 
 
-def get_roms_grid(mother, projection=None, *, configuration=None):
+def compute_roms_s_coordinates(nlevels, vstretching):
+    """Return the ROMS rho and w coordinates in bottom-to-surface order."""
+    n = int(nlevels)
+    if n < 1 or n != nlevels:
+        raise ValueError(f'Invalid number of ROMS s_rho levels: {nlevels!r}')
+
+    metadata = np.ma.asarray(vstretching)
+    if metadata.size != 1 or np.ma.is_masked(metadata):
+        raise ValueError('ROMS Vstretching must be a single integer')
+    version = float(metadata.item())
+    k_rho = np.arange(n, dtype=np.float64) + 0.5
+    k_w = np.arange(n + 1, dtype=np.float64)
+    if version in (1, 2, 3, 4):
+        return (k_rho - n) / n, (k_w - n) / n
+    if version != 5:
+        raise ValueError(f'Unsupported ROMS Vstretching={version:g}; expected 1-5')
+    if n < 2:
+        raise ValueError('Vstretching=5 requires at least two ROMS layers')
+
+    # The quadratic Souza coordinates are defined in ROMS/Utility/set_scoord.F.
+    def souza_s(k):
+        return (-(k*k - 2.0*k*n + k + n*n - n) / (n*n - n)
+                - 0.01*(k*k - k*n) / (1.0 - n))
+
+    s_w = souza_s(k_w)
+    s_w[0], s_w[-1] = -1.0, 0.0
+    return souza_s(k_rho), s_w
+
+
+def get_roms_vstretch(nc):
+    """Read the stretching version from a scalar variable or global attribute."""
+    for name in ('Vstretch', 'Vstretching'):
+        if name in nc.variables:
+            return read_roms_values(nc.variables[name], Ellipsis)
+    for name in ('Vstretching', 'Vstretch'):
+        value = nc.attrs.get(name) if isinstance(nc, S3Dataset) else getattr(nc, name, None)
+        if value is not None:
+            return value
+    return None
+
+
+def read_roms_s_coordinates(nc, *, vstretching=None):
+    """Use stored coordinates and reconstruct missing ones using the ROMS version."""
+    variables = nc.variables
+    nlevels = len(variables['Cs_r'])
+    if len(variables['Cs_w']) != nlevels + 1:
+        raise ValueError('ROMS Cs_w must contain N+1 interfaces')
+
+    # Xarray can synthesize an index for a dimension without a coordinate.
+    # Check membership to distinguish such a dimension from a stored variable.
+    coordinates = {
+        name: read_roms_values(variables[name], slice(None))
+        for name in ('s_rho', 's_w') if name in variables
+    }
+    if len(coordinates) < 2:
+        if vstretching is None:
+            vstretching = get_roms_vstretch(nc)
+        if vstretching is None:
+            raise ValueError('Cannot calculate missing ROMS s-coordinates: '
+                             'Vstretching/Vstretch metadata is absent')
+        s_rho, s_w = compute_roms_s_coordinates(nlevels, vstretching)
+        coordinates.setdefault('s_rho', s_rho)
+        coordinates.setdefault('s_w', s_w)
+
+    for name, length in (('s_rho', nlevels), ('s_w', nlevels + 1)):
+        if coordinates[name].shape != (length,):
+            raise ValueError(f'ROMS {name} must have shape ({length},)')
+    return coordinates['s_rho'], coordinates['s_w']
+
+
+def get_roms_grid(mother, projection=None, *, configuration=None, s3_prefix=None):
     '''
     Returns a ROMS object for the mother model of question
     - we currently have readers for NorShelf (mother=NS) and the MET NorKyst models (NKv2 and NKv3).
@@ -73,12 +143,15 @@ def get_roms_grid(mother, projection=None, *, configuration=None):
     NorKyst is a 800 m grid spacing ROMS model intended for Norway-scale fjord studies. NorShelf is a data assimilated
     ROMS model often used for SAR operational forecasting and other outside-of-the-coast applications.
 
-    Use 'IMR-NK-S3' for HI's NorKyst history, or 'IMR-NF-S3' with a
-    NorFjords configuration such as 'A01_v3'. A configured ROMSbase
-    instance can also be passed as mother.
+    Use 'IMR-NKv3' or 'IMR-NF' for local HI history. For S3, use 'IMR-NK-S3'
+    or 'IMR-NF-S3' with a NorFjords configuration such as 'A01_v3'. An
+    explicit s3_prefix selects a different archive folder. A configured
+    ROMSbase instance can also be passed as mother.
     '''
     if configuration is not None and mother != 'IMR-NF-S3':
         raise InputError('configuration is only used with IMR-NF-S3')
+    if s3_prefix is not None and mother not in ('IMR-NK-S3', 'IMR-NKv3-S3', 'IMR-NF-S3'):
+        raise InputError('s3_prefix is only used with an HI S3 reader')
 
     if isinstance(mother, ROMSbase):
         ROMS = mother
@@ -101,11 +174,14 @@ def get_roms_grid(mother, projection=None, *, configuration=None):
     elif mother == 'IMR-NF':
         ROMS = IMRNorFjords()
 
+    elif mother == 'IMR-NKv3':
+        ROMS = IMRNorKystv3()
+
     elif mother in ('IMR-NK-S3', 'IMR-NKv3-S3'):
-        ROMS = IMRNorKystS3()
+        ROMS = IMRNorKystS3(s3_prefix)
 
     elif mother == 'IMR-NF-S3':
-        ROMS = IMRNorFjordsS3(configuration)
+        ROMS = IMRNorFjordsS3(configuration, s3_prefix=s3_prefix)
 
     else:
         raise InputError(f'{mother=} is not a valid option. See docstring for more info.')
@@ -254,26 +330,32 @@ class ROMSbase(ROMSdepths, ROMSCropper):
             'lat_u', 'lat_v', 
             'lon_u', 'lon_v',
             'h', 'angle',
-            'Cs_r', 's_rho',
-            'Cs_w', 's_w',
-            'hc', 'Vstretch',
+            'Cs_r', 'Cs_w', 'hc',
         ]
         with open_roms_dataset(path, 'r') as ncdata:
+            grid_fields = {}
             for name in load_position_fields:
-                source = 'Vstretching' if name == 'Vstretch' and name not in ncdata.variables else name
-                if source not in ncdata.variables:
-                    raise TypeError(f'{source} is not available in {path}.')
+                if name not in ncdata.variables:
+                    raise TypeError(f'{name} is not available in {path}.')
                 # Ellipsis selects a whole variable, including scalar metadata.
-                setattr(self, name, read_roms_values(ncdata.variables[source], Ellipsis))
+                grid_fields[name] = read_roms_values(ncdata.variables[name], Ellipsis)
 
-            self.h_rho = self.__dict__.pop('h')
+            vstretching = get_roms_vstretch(ncdata)
+            s_rho, s_w = read_roms_s_coordinates(ncdata, vstretching=vstretching)
+            if vstretching is None:
+                raise TypeError(f'Vstretching/Vstretch is not available in {path}.')
 
             # True on land. Round first: MET's NorKyst v3 files are written with lossy compression and store
             # some water points as 1.0000038, which a plain bool() would count as land
-            load_mask = ['u', 'v', 'rho']
-            for load in load_mask:
+            for load in ('u', 'v', 'rho'):
                 mask = read_roms_values(ncdata.variables[f'mask_{load}'], slice(None))
-                setattr(self, f'{load}_mask', np.round(np.asarray(mask)) == 0)
+                grid_fields[f'{load}_mask'] = np.round(np.asarray(mask)) == 0
+
+        self.h_rho = grid_fields.pop('h')
+        for name, data in grid_fields.items():
+            setattr(self, name, data)
+        self.Vstretch = vstretching
+        self.s_rho, self.s_w = s_rho, s_w
 
     def get_x_y_z(self):
         '''
@@ -368,29 +450,28 @@ class METNorKystV3Hindcast(METNorKystV3):
     def load_grid_from_nc(self, path):
         """Read the one collocated source grid exactly once per setup."""
         with Dataset(path, 'r') as nc:
-            required = ('lon', 'lat', 'h', 'sea_mask', 's_rho', 's_w',
-                        'Cs_r', 'Cs_w', 'hc')
+            required = ('lon', 'lat', 'h', 'sea_mask', 'Cs_r', 'Cs_w', 'hc')
             absent = [name for name in required if name not in nc.variables]
             if absent:
                 raise ValueError(f'NorKyst v3 hindcast is missing {absent}: {path}')
             for name in ('lon', 'lat', 'h', 'sea_mask'):
                 if tuple(nc.variables[name].dimensions) != ('Y', 'X'):
                     raise ValueError(f'Hindcast {name} must have (Y, X) dimensions')
-            for name in ('s_rho', 'Cs_r'):
-                if tuple(nc.variables[name].dimensions) != ('s_rho',):
-                    raise ValueError(f'Hindcast {name} must have (s_rho,) dimensions')
-            for name in ('s_w', 'Cs_w'):
-                if tuple(nc.variables[name].dimensions) != ('s_w',):
-                    raise ValueError(f'Hindcast {name} must have (s_w,) dimensions')
+            for axis, curve in (('s_rho', 'Cs_r'), ('s_w', 'Cs_w')):
+                for name in (axis, curve):
+                    if name in nc.variables and tuple(nc.variables[name].dimensions) != (axis,):
+                        raise ValueError(f'Hindcast {name} must have ({axis},) dimensions')
+            s_rho, s_w = read_roms_s_coordinates(nc)
             self.lon_rho = nc.variables['lon'][:]
             self.lat_rho = nc.variables['lat'][:]
             self.h_rho = nc.variables['h'][:]
             self.rho_mask = np.asarray(nc.variables['sea_mask'][:]) != 1
-            for name in ('s_rho', 's_w', 'Cs_r', 'Cs_w'):
+            for name in ('Cs_r', 'Cs_w'):
                 setattr(self, name, nc.variables[name][:])
             # hc is a scalar NetCDF variable: use [()], not [:].
             self.hc = nc.variables['hc'][()]
 
+        self.s_rho, self.s_w = s_rho, s_w
         self._hindcast_grid_path = path
         # Aliases, not copies; ROMSCropper and N4ROMS already know these names.
         self.lon_u = self.lon_v = self.lon_rho
@@ -535,126 +616,105 @@ class NorShelf(ROMSbase):
             https = "https://thredds.met.no/thredds/dodsC/sea_norshelf_files/norshelf_qck_an_"
         return https+ "{0.year}{0.month:02}{0.day:02}".format(date) + "T00Z.nc"
 
-class IMRNorFjords(ROMSbase):
-    '''
-    Routines to check if IMR-NorFjords data is available, inherits grid-methods from ROMSbase
-    '''
-    def __str__(self):
-        return 'Havforskningsinstituttet Norfjords simulations'
+class IMRLocalHistory(ROMSbase):
+    """Find daily HI history files in a local archive."""
 
     @cached_property
     def all_local_norkyst_files(self):
-        '''
-        property holding all local ncfiles
-        '''
-        oliviafolder = '/cluster/work/projects/nn9238k/norfjords/'
-        print(f'- Assuming that norfjords data is available under {oliviafolder}')
-        self.folders = [oliviafolder]
-        self._bottom_folders()
-        return self._list_ncfiles()
+        print(f'- Looking for HI history files under {self.local_folder}')
+        return [os.path.join(folder, name)
+                for folder, _, names in os.walk(self.local_folder)
+                for name in names if '.nc' in name]
+
+    @property
+    def all_local_files(self):
+        return self.all_local_norkyst_files
+
+    def get_local(self, date):
+        return self._connect_date_to_file(self.all_local_files, date)
+
+    def get_norkyst_local(self, date):
+        return self.get_local(date)
 
     def test_day(self, date):
-        '''
-        See if the local file exists that day, and has enough data
-        date: datetime object
-        '''
         file = self.get_norkyst_local(date)
         self.test_ncfile(file)
         return file
 
     def test_ncfile(self, file):
         try:
-            with Dataset(file, 'r') as d:
-                if len(get_roms_time_variable(d)) < 24:
-                    raise NoAvailableData(f'{file} does not have a complete timeseries')
-        except:
-            raise NoAvailableData
-
-    def get_norkyst_local(self, date):
-        '''
-        Looks for NorKyst data in the predefined folders.
-        '''
-        return self._connect_date_to_file(self.all_local_norkyst_files, date)
+            with Dataset(file, 'r') as nc:
+                records = len(get_roms_time_variable(nc))
+        except (OSError, ValueError) as exc:
+            raise NoAvailableData(f'Could not read HI ROMS records in {file}') from exc
+        if records < 24:
+            raise NoAvailableData(f'{file} does not have a complete timeseries')
 
     def _connect_date_to_file(self, all_ncfiles, date):
-        '''
-        check which date to start with
-        '''
-        # Identify the files using their names (ie. not a filelist approach?)
-        year  = str(date.year)
-        month = '{:02d}'.format(date.month)
-        day   = '{:02d}'.format(date.day)
+        day = date.strftime('%Y%m%d')
+        for path in all_ncfiles:
+            interval = os.path.basename(path).rsplit('_', 1)[-1]
+            if day in interval.split('-', 1)[0]:
+                return path
+        raise NoAvailableData(f'No HI ROMS file starts on {date.date()} under {self.local_folder}')
 
-        files = [files for files in all_ncfiles if year+month+day in files]
 
-        if not any(files):
-            print(f'- did not find {date}')
+class IMRNorFjords(IMRLocalHistory):
+    """NorFjords history in local storage."""
 
-        # I want the file that starts the same date as my date
-        for f in files:
-            if f'{year}{month}{day}' in f.split('_')[-1].split('-')[0]:
-                read_file = f
-                break
+    local_folder = '/cluster/work/projects/nn9238k/norfjords/'
 
-        return read_file
+    def __str__(self):
+        return 'Havforskningsinstituttet Norfjords simulations'
 
-    def _bottom_folders(self):
-        '''
-        Returns the folders on the bottom of the pyramid (hence the name)
-        mandatory:
-        folders   - parent folder(s) to cycle through
-        '''
-        # ----
-        dirs = []
-        for folder in self.folders:
-            dirs.extend([x[0] for x in os.walk(folder)])
 
-        # remove folders that contain folders
-        leaf_branch = []
-        for dr in dirs:
-            if dr[-1]=='/':
-                continue
-            else:
-                # This string is at the end of the branch, thus this is where the data is stored
-                leaf_branch.append(dr)
-        self.subfolders = leaf_branch
+class IMRNorKystv3(IMRLocalHistory):
+    """NorKyst v3 history in local storage."""
 
-    def _list_ncfiles(self):
-        '''
-        returns list of all files in directories (or in one single directory)
-        '''
-        ncfiles = []
-        for dr in self.subfolders:
-            stuff   = os.listdir(dr)
-            ncfiles.extend([dr+'/'+fil for fil in stuff if '.nc' in fil])
-        return ncfiles
+    local_folder = '/cluster/work/projects/nn9238k/norkyst/'
+
+    def __str__(self):
+        return 'Havforskningsinstituttet NorKyst v3 simulations'
+
 
 class IMRHistoryS3(ROMSbase):
-    """Use the native ROMS grid with year-partitioned HI history objects."""
+    """Use the native ROMS grid with HI history objects."""
 
-    def __init__(self, s3_prefix, filename_prefix):
-        self.s3_prefix = s3_prefix
+    def __init__(self, s3_prefix, filename_prefix=None, *, year_folders=True):
+        if not isinstance(s3_prefix, str) or not s3_prefix.startswith('s3://'):
+            raise InputError('Specify the HI archive folder as s3://bucket/prefix')
+        s3_prefix = s3_prefix[5:].rstrip('/')
+        bucket, _, folder = s3_prefix.partition('/')
+        if not bucket or not folder:
+            raise InputError('Specify the HI archive folder as s3://bucket/prefix')
+        self.s3_prefix = f's3://{s3_prefix}'
         self.filename_prefix = filename_prefix
-        self._objects_by_year = {}
+        self.year_folders = year_folders
+        self._objects_by_folder = {}
 
     def files_between(self, start, stop):
         """Find daily history objects intersecting [start, stop)."""
         if stop <= start:
             raise ValueError('The end of the ROMS search must follow its start')
-        # January 1 at 00:00 can be stored in the file opened on December 31.
-        first_year = (start - timedelta(days=1)).year
-        last_year = (stop - timedelta(microseconds=1)).year
+        folders = [self.s3_prefix]
+        if self.year_folders:
+            # January 1 at 00:00 can be stored in the file opened on December 31.
+            first_year = (start - timedelta(days=1)).year
+            last_year = (stop - timedelta(microseconds=1)).year
+            folders = [f'{self.s3_prefix}/{year}' for year in range(first_year, last_year + 1)]
         matches = []
-        for year in range(first_year, last_year + 1):
-            if year not in self._objects_by_year:
-                self._objects_by_year[year] = tuple(
-                    history_objects(f'{self.s3_prefix}/{year}', self.filename_prefix))
-            matches.extend(obj for obj in self._objects_by_year[year]
+        for folder in folders:
+            if folder not in self._objects_by_folder:
+                self._objects_by_folder[folder] = tuple(history_objects(folder, self.filename_prefix))
+            matches.extend(obj for obj in self._objects_by_folder[folder]
                            if obj[1] >= start and obj[0] < stop)
         if not matches:
             raise NoAvailableData(f'No HI history objects in {self.s3_prefix} for {start} to {stop}')
+        if len({series for _, _, series, _ in matches}) > 1:
+            raise InputError(f'Multiple ROMS series under {self.s3_prefix}. '
+                             'Choose a single grid with s3_prefix or filename_prefix.')
         # Give a later starting file precedence at overlapping timestamps.
-        return [path for _, _, path in sorted(matches)]
+        return [path for _, _, _, path in sorted(matches)]
 
     def test_day(self, date):
         start = datetime(date.year, date.month, date.day)
@@ -671,29 +731,41 @@ class IMRHistoryS3(ROMSbase):
 class IMRNorKystS3(IMRHistoryS3):
     """NorKyst history files in HI's S3 archive."""
 
-    def __init__(self):
-        super().__init__('s3://osea-roms/Norkyst/his', 'norkyst_800m_his.nc4_')
+    def __init__(self, s3_prefix=None, *, filename_prefix=None, year_folders=True):
+        if s3_prefix is None:
+            s3_prefix = 's3://osea-roms/Norkyst/his'
+            if filename_prefix is None:
+                filename_prefix = 'norkyst_800m_his.nc4_'
+        super().__init__(s3_prefix, filename_prefix, year_folders=year_folders)
 
     def __str__(self):
         return 'Havforskningsinstituttet NorKyst history (S3)'
 
 
 class IMRNorFjordsS3(IMRHistoryS3):
-    """NorFjords history files for a named configuration such as A01_v3."""
+    """NorFjords history files for a named configuration or custom S3 folder."""
 
-    def __init__(self, configuration):
-        if isinstance(configuration, str):
-            configuration = configuration.removesuffix('/')
-        if not isinstance(configuration, str) or not re.fullmatch(
-                r'[A-Za-z0-9][A-Za-z0-9_-]*', configuration):
-            raise InputError("Choose a NorFjords configuration such as 'A01_v3'")
+    def __init__(self, configuration=None, *, s3_prefix=None, filename_prefix=None,
+                 year_folders=True):
+        if isinstance(configuration, str) and configuration.startswith('s3://') and s3_prefix is None:
+            s3_prefix, configuration = configuration, None
+        if s3_prefix is None:
+            if isinstance(configuration, str):
+                configuration = configuration.removesuffix('/')
+            if not isinstance(configuration, str) or not re.fullmatch(
+                    r'[A-Za-z0-9][A-Za-z0-9_-]*', configuration):
+                raise InputError("Choose a NorFjords configuration such as 'A01_v3'")
+            s3_prefix = f's3://osea-roms/Norfjords/{configuration}/his'
+            if filename_prefix is None:
+                filename_prefix = 'norfjords_160m_his.nc4_'
+        elif configuration is not None:
+            raise InputError('Choose either a NorFjords configuration or an explicit s3_prefix')
         self.configuration = configuration
-        # All configurations share a filename pattern. Their folders identify
-        # distinct ROMS grids and must be selected before looking up any dates.
-        super().__init__(f's3://osea-roms/Norfjords/{configuration}/his', 'norfjords_160m_his.nc4_')
+        super().__init__(s3_prefix, filename_prefix, year_folders=year_folders)
 
     def __str__(self):
-        return f'Havforskningsinstituttet NorFjords {self.configuration} history (S3)'
+        domain = self.configuration if self.configuration is not None else self.s3_prefix
+        return f'Havforskningsinstituttet NorFjords {domain} history (S3)'
 
 
 # Methods for downloading data from a ROMS output file and preparing them to be interpolated to FVCOM

@@ -44,6 +44,9 @@ class FakeVar:
     def __getitem__(self, key):
         return self.data[key]
 
+    def __len__(self):
+        return len(self.data)
+
 
 class FakeDataset:
     def __init__(self, vars):
@@ -110,6 +113,17 @@ def test_hindcast_schema_rejects_invalid_grid_dimensions(monkeypatch):
     monkeypatch.setattr(roms_grid, 'Dataset', lambda *args: ds)
     with pytest.raises(ValueError, match='lon must have'):
         roms_grid.get_roms_grid('NKv3-hindcast').load_grid_from_nc('bad.nc')
+
+
+def test_hindcast_reconstructs_missing_w_coordinate(monkeypatch):
+    ds = _hindcast_data()
+    del ds.variables['s_w']
+    ds.Vstretching = 5
+    monkeypatch.setattr(roms_grid, 'Dataset', lambda *args: ds)
+    grid = roms_grid.get_roms_grid('NKv3-hindcast')
+    grid.load_grid_from_nc('synthetic.nc')
+    np.testing.assert_allclose(grid.s_w, [-1, -.01, 0])
+    np.testing.assert_array_equal(grid.s_rho, [-.75, -.25])
 
 
 def test_hindcast_reader_maps_all_fields_and_preserves_geographic_velocities(monkeypatch):

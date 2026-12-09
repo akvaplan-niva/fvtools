@@ -32,6 +32,7 @@ def main(restartfile = None, restart_date = None, fvcom_grid = 'M.npy', mother =
 
     mother       - 'NKv2' or 'NKv3' for NorKyst-800
                    'H-NS' for hourly- or 'D-NS' for daily averaged NorShelf 2.4km files
+                   'IMR-NF' or 'IMR-NKv3' for local HI NorFjords or NorKyst data
                    'IMR-NK-S3' for NorKyst history or a reader such as IMRNorFjordsS3('A01_v3')
     uv           - set True if you want to interpolate velocity fields to the mesh
     proj         - set projection, default: epsg:32633 (UTM33)

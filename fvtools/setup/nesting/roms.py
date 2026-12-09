@@ -56,7 +56,7 @@ def main(fvcom_grd,
                  - 'NKv2' for NorKyst-800 version 2, with data from 2017-02-20 to 2025-10-17
                  - 'NKv3' for NorKyst-800 version 3, with data from 2023-05-07 to present
                  - 'H-NS' or 'D-NS' for hourly values or daily averages from NorShelf-2.4km
-                 - 'IMR-NF' for local HI NorFjords data
+                 - 'IMR-NF' or 'IMR-NKv3' for local HI NorFjords or NorKyst data
                  - 'IMR-NK-S3' for NorKyst history directly from HI S3
                  - a configured reader such as IMRNorFjordsS3('A01_v3')
     weights    - tuple giving the weight interval for the nest nodes and cells. By default, weights = [2.5e-4, 2.5e-5].
