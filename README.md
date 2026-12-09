@@ -166,11 +166,14 @@ MET Norway does _not_ guarantee data is continuous in time. We must keep the tid
 - `NKv3` — operational NorKyst v3 forecast (staggered ROMS C-grid)
 - `NKv3-hindcast` or `NKv3H` — NorKyst v3 hindcast (collocated lon/lat grid)
 - `H-NS` and `D-NS` — hourly/daily NorShelf
-- `IMR-NF` — local HI NorFjords archive
+- `IMR-NF` and `IMR-NKv3` — local HI NorFjords and NorKyst v3 archives
 - `IMR-NK-S3` — NorKyst history directly from HI S3
 - `IMR-NF-S3` — NorFjords history directly from HI S3 for a selected subdomain
 
-The readers use the standard AWS credential chain. Put the credentials issued
+The local readers search the archive root and its subdirectories. To use a
+different local directory, set `reader.local_folder` before the first lookup.
+
+The S3 readers use the standard AWS credential chain. Put the credentials issued
 for HI S3 in `~/.aws/credentials` (`%USERPROFILE%\.aws\credentials` on Windows).
 A `[default]` profile works automatically when no other credential source
 takes precedence. For a named profile such as `[hi]`, set `AWS_PROFILE=hi`
@@ -213,6 +216,10 @@ For `A01_v3`, the NorFjords reader looks under
 `norfjords_160m_his.nc4_2026092601-2026092700`. Choose the configuration whose
 grid covers your FVCOM domain.
 
+Use `IMRNorFjordsS3` or `IMRNorKystS3` with `year_folders=False` when HI
+stores objects directly in the `his` folder. To select a series in that
+archive, set `filename_prefix` to the series name before the timestamp interval.
+
 The same `mother` values work in `fvtools.setup.initial.roms.main`. S3
 history files are selected from their filename intervals
 (`YYYYMMDDHH-YYYYMMDDHH`). The file list uses the timestamps actually stored
@@ -220,6 +227,10 @@ in the NetCDF files and includes both requested UTC calendar days. The
 reader uses xarray and h5netcdf over S3 byte ranges. It reads static grid
 metadata at setup and slices the model fields before loading them. Actual
 traffic depends on the HDF5 chunk layout.
+
+If a history file omits `s_rho` or `s_w`, the reader reconstructs the missing
+coordinates from `Vstretching` or `Vstretch`. It uses the stretching curves
+`Cs_r` and `Cs_w` stored in the file.
 
 Adding a ROMS reader to `fvtools.grid.roms_grid` can support other ROMS experiments.
 

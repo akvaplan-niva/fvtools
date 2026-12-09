@@ -17,7 +17,8 @@ TIME_UNITS = 'hours since 2024-12-31 00:00:00'
 FVCOM_UNITS = 'days since 1858-11-17 00:00:00'
 
 
-def write_history(path, hours, clock='ocean_time'):
+def write_history(path, hours, clock='ocean_time', *, omit_coordinates=(),
+                  stretching=4, stretching_name='Vstretching', stretching_as_attribute=False):
     # Use the same native staggered layout as the local HI readers, including
     # one missing wet-field value to compare xarray and netCDF4 masks.
     with netCDF4.Dataset(path, 'w') as nc:
@@ -52,11 +53,15 @@ def write_history(path, hours, clock='ocean_time'):
                     np.arange(np.prod(field_shape)).reshape(field_shape))
         nc['salt'][0, 1, 1, 1] = -999.
         nc.createVariable('hc', 'f8').assignValue(5.)
-        nc.createVariable('Vstretching', 'i4').assignValue(4)
+        if stretching_as_attribute:
+            nc.setncattr(stretching_name, stretching)
+        elif stretching_name is not None:
+            nc.createVariable(stretching_name, 'i4').assignValue(stretching)
         for axis, curve, values in (
             ('s_rho', 'Cs_r', [-0.75, -0.25]), ('s_w', 'Cs_w', [-1., -0.5, 0.]),
         ):
-            nc.createVariable(axis, 'f8', (axis,))[:] = values
+            if axis not in omit_coordinates:
+                nc.createVariable(axis, 'f8', (axis,))[:] = values
             nc.createVariable(curve, 'f8', (axis,))[:] = values
 
 
@@ -82,13 +87,14 @@ class FakeArchive:
 
 def test_s3_filelist_uses_actual_records_across_year_and_preserves_indices(tmp_path, monkeypatch):
     source = roms_grid.get_roms_grid('IMR-NK-S3')
-    prefix = source.s3_prefix
+    prefix = 's3://osea-roms/Norkyst/his'
     previous = f'{prefix}/2024/norkyst_800m_his.nc4_2024123101-2025010101'
-    current = f'{prefix}/2025/norkyst_800m_his.nc4_2025010101-2025010200'
+    current = f'{prefix}/2025/norkyst_800m_his_2025010101-2025010200.nc4'
     unrelated = f'{prefix}/2025/README.txt'
     paths = {url: tmp_path / f'{i}.nc' for i, url in enumerate([previous, current, unrelated])}
     write_history(paths[previous], [1, 24, 25])
-    write_history(paths[current], [25, 26, 48], clock='time')
+    write_history(paths[current], [25, 26, 48], clock='time',
+                  omit_coordinates=('s_w',), stretching_name='Vstretch')
     archive = FakeArchive(paths)
     monkeypatch.setattr(s3_source, '_filesystem', lambda: archive)
 
@@ -102,15 +108,21 @@ def test_s3_filelist_uses_actual_records_across_year_and_preserves_indices(tmp_p
     assert all(handle.closed for _, handle in archive.handles)
     with pytest.raises(roms_grid.NoAvailableData, match='2025-01-03'):
         make_fileList('2025-01-01', '2025-01-03', source)
+    source.load_grid_from_nc(current)
+    np.testing.assert_allclose(source.s_w, [-1, -.5, 0])
+    assert archive.handles[-1][1].closed
 
 
-def test_norfjords_s3_matches_local_hi_grid_and_staggered_slices(tmp_path, monkeypatch):
+@pytest.mark.parametrize('omit_w', [False, True])
+def test_norfjords_s3_matches_local_hi_grid_and_staggered_slices(tmp_path, monkeypatch, omit_w):
     prefix = 's3://osea-roms/Norfjords/A01_v3/his'
     local = tmp_path / 'history.nc'
     remote = f'{prefix}/2026/norfjords_160m_his.nc4_2026092601-2026092700'
     restart_time = datetime(2026, 9, 26, 1)
     first_hour = netCDF4.date2num(restart_time, TIME_UNITS)
-    write_history(local, [first_hour, first_hour + 1])
+    write_history(local, [first_hour, first_hour + 1],
+                  omit_coordinates=('s_w',) if omit_w else (),
+                  stretching=5, stretching_as_attribute=omit_w)
     archive = FakeArchive({remote: local})
     monkeypatch.setattr(s3_source, '_filesystem', lambda: archive)
 
@@ -120,6 +132,10 @@ def test_norfjords_s3_matches_local_hi_grid_and_staggered_slices(tmp_path, monke
     baseline.load_grid_from_nc(local)
     for field in ('h_rho', 'lon_rho', 'lon_u', 'lon_v', 'u_mask', 'v_mask', 'rho_mask', 's_rho', 's_w'):
         np.testing.assert_array_equal(getattr(grid, field), getattr(baseline, field))
+    np.testing.assert_array_equal(grid.s_rho, [-.75, -.25])
+    np.testing.assert_allclose(grid.s_w, [-1, -.01 if omit_w else -.5, 0])
+    # Interface depths combine the reconstructed s_w and the stored Cs_w.
+    np.testing.assert_allclose(grid.zw_rho[:, 0, 0], [-30, -12.9 if omit_w else -15, 0])
     assert roms_grid.get_roms_grid(grid) is grid
 
     reader = roms_grid.RomsDownloader()
@@ -177,3 +193,54 @@ def test_norfjords_configuration_restricts_the_listing(monkeypatch):
         roms_grid.get_roms_grid('IMR-NF-S3')
     with pytest.raises(roms_grid.InputError, match='Choose a NorFjords configuration'):
         roms_grid.IMRNorFjordsS3('A01_v3/his')
+    with pytest.raises(roms_grid.InputError, match='Choose a NorFjords configuration'):
+        roms_grid.IMRNorFjordsS3('s3://test-bucket/history')
+
+
+@pytest.mark.parametrize('mother', ['IMR-NF', 'IMR-NKv3'])
+def test_local_hi_loads_history_from_root_and_subdirectories(tmp_path, mother):
+    first = tmp_path / 'history.nc4_2024123101-2025010100'
+    (tmp_path / '2025').mkdir()
+    second = tmp_path / '2025' / 'history_2025010101-2025010200.nc'
+    for path, start in ((first, 1), (second, 25)):
+        write_history(path, np.arange(start, start + 24), clock='time',
+                      omit_coordinates=('s_rho', 's_w'), stretching_name='Vstretch')
+
+    grid = roms_grid.get_roms_grid(mother, Proj('epsg:32633'))
+    grid.local_folder = str(tmp_path) + '/'
+    assert grid.test_day(datetime(2024, 12, 31)) == str(first)
+    assert grid.test_day(datetime(2025, 1, 1)) == str(second)
+    grid.load_grid(date=datetime(2025, 1, 1))
+    np.testing.assert_allclose(grid.s_rho, [-.75, -.25])
+    np.testing.assert_allclose(grid.s_w, [-1, -.5, 0])
+
+
+def test_norfjords_s3_selects_one_series_in_a_shared_flat_archive(monkeypatch):
+    prefix = 's3://osea-roms/Norfjords/A01_v3/his'
+    first = f'{prefix}/fjord_a_his.nc4_2025010101-2025010200'
+    second = f'{prefix}/fjord_b_his_2025010101-2025010200.nc4'
+    archive = FakeArchive({first: None, second: None})
+    monkeypatch.setattr(s3_source, '_filesystem', lambda: archive)
+    start, stop = datetime(2025, 1, 1), datetime(2025, 1, 2)
+    ambiguous = roms_grid.IMRNorFjordsS3('A01_v3', filename_prefix=None, year_folders=False)
+    with pytest.raises(roms_grid.InputError, match='Multiple ROMS series'):
+        ambiguous.files_between(start, stop)
+    selected = roms_grid.IMRNorFjordsS3(
+        'A01_v3', filename_prefix='fjord_b_his', year_folders=False)
+    assert selected.files_between(start, stop) == [second]
+    assert archive.listings == [prefix, prefix]
+
+
+@pytest.mark.parametrize('use_s3', [False, True])
+def test_hi_grid_missing_s_w_requires_stretching_metadata(tmp_path, monkeypatch, use_s3):
+    local = tmp_path / 'history.nc'
+    write_history(local, [1], omit_coordinates=('s_w',), stretching_name=None)
+    if use_s3:
+        path = 's3://test-bucket/history.nc'
+        archive = FakeArchive({path: local})
+        monkeypatch.setattr(s3_source, '_filesystem', lambda: archive)
+        grid = roms_grid.get_roms_grid('IMR-NK-S3')
+    else:
+        path, grid = local, roms_grid.get_roms_grid('IMR-NF')
+    with pytest.raises(ValueError, match='Vstretching/Vstretch metadata is absent'):
+        grid.load_grid_from_nc(path)
