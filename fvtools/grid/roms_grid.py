@@ -135,7 +135,7 @@ def read_roms_s_coordinates(nc, *, vstretching=None):
     return coordinates['s_rho'], coordinates['s_w']
 
 
-def get_roms_grid(mother, projection=None, *, configuration=None, s3_prefix=None):
+def get_roms_grid(mother, projection=None, *, configuration=None):
     '''
     Returns a ROMS object for the mother model of question
     - we currently have readers for NorShelf (mother=NS) and the MET NorKyst models (NKv2 and NKv3).
@@ -144,14 +144,11 @@ def get_roms_grid(mother, projection=None, *, configuration=None, s3_prefix=None
     ROMS model often used for SAR operational forecasting and other outside-of-the-coast applications.
 
     Use 'IMR-NKv3' or 'IMR-NF' for local HI history. For S3, use 'IMR-NK-S3'
-    or 'IMR-NF-S3' with a NorFjords configuration such as 'A01_v3'. An
-    explicit s3_prefix selects a different archive folder. A configured
-    ROMSbase instance can also be passed as mother.
+    or 'IMR-NF-S3' with a NorFjords configuration such as 'A01_v3'.
+    A configured ROMSbase instance can also be passed as mother.
     '''
     if configuration is not None and mother != 'IMR-NF-S3':
         raise InputError('configuration is only used with IMR-NF-S3')
-    if s3_prefix is not None and mother not in ('IMR-NK-S3', 'IMR-NKv3-S3', 'IMR-NF-S3'):
-        raise InputError('s3_prefix is only used with an HI S3 reader')
 
     if isinstance(mother, ROMSbase):
         ROMS = mother
@@ -178,10 +175,10 @@ def get_roms_grid(mother, projection=None, *, configuration=None, s3_prefix=None
         ROMS = IMRNorKystv3()
 
     elif mother in ('IMR-NK-S3', 'IMR-NKv3-S3'):
-        ROMS = IMRNorKystS3(s3_prefix)
+        ROMS = IMRNorKystS3()
 
     elif mother == 'IMR-NF-S3':
-        ROMS = IMRNorFjordsS3(configuration, s3_prefix=s3_prefix)
+        ROMS = IMRNorFjordsS3(configuration)
 
     else:
         raise InputError(f'{mother=} is not a valid option. See docstring for more info.')
@@ -680,14 +677,8 @@ class IMRNorKystv3(IMRLocalHistory):
 class IMRHistoryS3(ROMSbase):
     """Use the native ROMS grid with HI history objects."""
 
-    def __init__(self, s3_prefix, filename_prefix=None, *, year_folders=True):
-        if not isinstance(s3_prefix, str) or not s3_prefix.startswith('s3://'):
-            raise InputError('Specify the HI archive folder as s3://bucket/prefix')
-        s3_prefix = s3_prefix[5:].rstrip('/')
-        bucket, _, folder = s3_prefix.partition('/')
-        if not bucket or not folder:
-            raise InputError('Specify the HI archive folder as s3://bucket/prefix')
-        self.s3_prefix = f's3://{s3_prefix}'
+    def __init__(self, s3_prefix, filename_prefix, *, year_folders=True):
+        self.s3_prefix = s3_prefix
         self.filename_prefix = filename_prefix
         self.year_folders = year_folders
         self._objects_by_folder = {}
@@ -712,7 +703,7 @@ class IMRHistoryS3(ROMSbase):
             raise NoAvailableData(f'No HI history objects in {self.s3_prefix} for {start} to {stop}')
         if len({series for _, _, series, _ in matches}) > 1:
             raise InputError(f'Multiple ROMS series under {self.s3_prefix}. '
-                             'Choose a single grid with s3_prefix or filename_prefix.')
+                             'Choose a single grid with filename_prefix.')
         # Give a later starting file precedence at overlapping timestamps.
         return [path for _, _, _, path in sorted(matches)]
 
@@ -731,41 +722,29 @@ class IMRHistoryS3(ROMSbase):
 class IMRNorKystS3(IMRHistoryS3):
     """NorKyst history files in HI's S3 archive."""
 
-    def __init__(self, s3_prefix=None, *, filename_prefix=None, year_folders=True):
-        if s3_prefix is None:
-            s3_prefix = 's3://osea-roms/Norkyst/his'
-            if filename_prefix is None:
-                filename_prefix = 'norkyst_800m_his.nc4_'
-        super().__init__(s3_prefix, filename_prefix, year_folders=year_folders)
+    def __init__(self, *, filename_prefix='norkyst_800m_his.nc4_', year_folders=True):
+        super().__init__('s3://osea-roms/Norkyst/his', filename_prefix, year_folders=year_folders)
 
     def __str__(self):
         return 'Havforskningsinstituttet NorKyst history (S3)'
 
 
 class IMRNorFjordsS3(IMRHistoryS3):
-    """NorFjords history files for a named configuration or custom S3 folder."""
+    """NorFjords history files for a named configuration such as A01_v3."""
 
-    def __init__(self, configuration=None, *, s3_prefix=None, filename_prefix=None,
+    def __init__(self, configuration, *, filename_prefix='norfjords_160m_his.nc4_',
                  year_folders=True):
-        if isinstance(configuration, str) and configuration.startswith('s3://') and s3_prefix is None:
-            s3_prefix, configuration = configuration, None
-        if s3_prefix is None:
-            if isinstance(configuration, str):
-                configuration = configuration.removesuffix('/')
-            if not isinstance(configuration, str) or not re.fullmatch(
-                    r'[A-Za-z0-9][A-Za-z0-9_-]*', configuration):
-                raise InputError("Choose a NorFjords configuration such as 'A01_v3'")
-            s3_prefix = f's3://osea-roms/Norfjords/{configuration}/his'
-            if filename_prefix is None:
-                filename_prefix = 'norfjords_160m_his.nc4_'
-        elif configuration is not None:
-            raise InputError('Choose either a NorFjords configuration or an explicit s3_prefix')
+        if isinstance(configuration, str):
+            configuration = configuration.removesuffix('/')
+        if not isinstance(configuration, str) or not re.fullmatch(
+                r'[A-Za-z0-9][A-Za-z0-9_-]*', configuration):
+            raise InputError("Choose a NorFjords configuration such as 'A01_v3'")
         self.configuration = configuration
-        super().__init__(s3_prefix, filename_prefix, year_folders=year_folders)
+        super().__init__(f's3://osea-roms/Norfjords/{configuration}/his', filename_prefix,
+                         year_folders=year_folders)
 
     def __str__(self):
-        domain = self.configuration if self.configuration is not None else self.s3_prefix
-        return f'Havforskningsinstituttet NorFjords {domain} history (S3)'
+        return f'Havforskningsinstituttet NorFjords {self.configuration} history (S3)'
 
 
 # Methods for downloading data from a ROMS output file and preparing them to be interpolated to FVCOM

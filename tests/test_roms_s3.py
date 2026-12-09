@@ -87,7 +87,7 @@ class FakeArchive:
 
 def test_s3_filelist_uses_actual_records_across_year_and_preserves_indices(tmp_path, monkeypatch):
     source = roms_grid.get_roms_grid('IMR-NK-S3')
-    prefix = source.s3_prefix
+    prefix = 's3://osea-roms/Norkyst/his'
     previous = f'{prefix}/2024/norkyst_800m_his.nc4_2024123101-2025010101'
     current = f'{prefix}/2025/norkyst_800m_his_2025010101-2025010200.nc4'
     unrelated = f'{prefix}/2025/README.txt'
@@ -193,6 +193,8 @@ def test_norfjords_configuration_restricts_the_listing(monkeypatch):
         roms_grid.get_roms_grid('IMR-NF-S3')
     with pytest.raises(roms_grid.InputError, match='Choose a NorFjords configuration'):
         roms_grid.IMRNorFjordsS3('A01_v3/his')
+    with pytest.raises(roms_grid.InputError, match='Choose a NorFjords configuration'):
+        roms_grid.IMRNorFjordsS3('s3://test-bucket/history')
 
 
 @pytest.mark.parametrize('mother', ['IMR-NF', 'IMR-NKv3'])
@@ -213,28 +215,18 @@ def test_local_hi_loads_history_from_root_and_subdirectories(tmp_path, mother):
     np.testing.assert_allclose(grid.s_w, [-1, -.5, 0])
 
 
-@pytest.mark.parametrize('mother', ['IMR-NK-S3', 'IMR-NF-S3'])
-def test_hi_s3_factory_accepts_an_explicit_archive_prefix(monkeypatch, mother):
-    prefix = 's3://test-bucket/history'
-    path = f'{prefix}/2025/hi_grid_2025010101-2025010200.nc'
-    archive = FakeArchive({path: None})
-    monkeypatch.setattr(s3_source, '_filesystem', lambda: archive)
-    grid = roms_grid.get_roms_grid(mother, s3_prefix=prefix)
-    assert grid.files_between(datetime(2025, 1, 1, 1), datetime(2025, 1, 2)) == [path]
-
-
 def test_norfjords_s3_selects_one_series_in_a_shared_flat_archive(monkeypatch):
-    prefix = 's3://test-bucket/NorFjords/his'
+    prefix = 's3://osea-roms/Norfjords/A01_v3/his'
     first = f'{prefix}/fjord_a_his.nc4_2025010101-2025010200'
     second = f'{prefix}/fjord_b_his_2025010101-2025010200.nc4'
     archive = FakeArchive({first: None, second: None})
     monkeypatch.setattr(s3_source, '_filesystem', lambda: archive)
     start, stop = datetime(2025, 1, 1), datetime(2025, 1, 2)
-    ambiguous = roms_grid.IMRNorFjordsS3(prefix, year_folders=False)
+    ambiguous = roms_grid.IMRNorFjordsS3('A01_v3', filename_prefix=None, year_folders=False)
     with pytest.raises(roms_grid.InputError, match='Multiple ROMS series'):
         ambiguous.files_between(start, stop)
     selected = roms_grid.IMRNorFjordsS3(
-        s3_prefix=prefix, filename_prefix='fjord_b_his', year_folders=False)
+        'A01_v3', filename_prefix='fjord_b_his', year_folders=False)
     assert selected.files_between(start, stop) == [second]
     assert archive.listings == [prefix, prefix]
 

@@ -216,11 +216,9 @@ For `A01_v3`, the NorFjords reader looks under
 `norfjords_160m_his.nc4_2026092601-2026092700`. Choose the configuration whose
 grid covers your FVCOM domain.
 
-For an alternate S3 archive, pass `s3_prefix='s3://bucket/path/to/his'` to
-`get_roms_grid`. Use `IMRNorFjordsS3` or `IMRNorKystS3` with
-`year_folders=False` when objects are stored directly in that folder. If the
-folder holds multiple grids, set `filename_prefix` to the series name before
-the timestamp interval.
+Use `IMRNorFjordsS3` or `IMRNorKystS3` with `year_folders=False` when HI
+stores objects directly in the `his` folder. To select a series in that
+archive, set `filename_prefix` to the series name before the timestamp interval.
 
 The same `mother` values work in `fvtools.setup.initial.roms.main`. S3
 history files are selected from their filename intervals
