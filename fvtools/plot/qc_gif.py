@@ -20,6 +20,7 @@ SECTION_VELOCITY_FIELDS = {
 
 # Only the speed magnitude is cell-centred. Vorticity and PV are nodal.
 CELL_VELOCITY_FIELDS = frozenset({'sp', 'sp_lev'})
+BAROTROPIC_DERIVED_FIELDS = frozenset({'pv', 'vorticity', 'sp'})
     
 # ----------------------------------------------------------------------------------------
 #                     Create an animation from a number of files
@@ -34,6 +35,8 @@ def main(folder=None, fname=None, filelist=None, var=None,
 
     When both sigma and z are supplied, create both horizontal movie types:
     sigma movies ignore z, and z-level movies ignore sigma.
+    Fields without a vertical dimension are skipped with a warning in
+    z-level and vertical section movies.
 
     For section normal-flow animations, specify section=... and
     var=['normal_velocity']; optional section_vlim is in m/s.
@@ -216,10 +219,10 @@ def surface_movie(**kwargs):
 def zlevel_movie(**kwargs):
     """Make a constant-depth movie, ignoring any supplied sigma layer."""
     _validate_scalar_fields(kwargs['var'])
-    unsupported = {'zeta', 'vorticity', 'pv', 'sp'}
-    if not any(field not in unsupported for field in kwargs['var']):
-        raise ValueError('No plottable fields for z-level movies')
-    options = {**kwargs, 'sigma': None}
+    selected = _select_vertical_fields(kwargs, 'z-level movies')
+    if not selected:
+        return []
+    options = {**kwargs, 'sigma': None, 'var': selected}
     # If main() requested both movie types, use colour limits estimated
     # across all sigma levels, not the sigma layer used by surface_movie().
     options['cb'] = kwargs.get('zlevel_cb') or kwargs['cb']
@@ -227,8 +230,31 @@ def zlevel_movie(**kwargs):
     return _write_horizontal_movies(
         maker, options, callback=maker.zlevel_animate,
         suffix=f'{options["z"]}m_depth',
-        excluded=('zeta', 'vorticity', 'pv', 'sp'),
     )
+
+
+def _select_vertical_fields(options, plot_type, *, section=False):
+    """Select fields with sigma layers or levels before preparing the grid."""
+    selected = []
+    skipped = []
+    with Dataset(options['List'][0]) as dataset:
+        for field in options['var']:
+            if field == 'sp_lev' or (section and field in SECTION_VELOCITY_FIELDS):
+                selected.append(field)
+            elif field in BAROTROPIC_DERIVED_FIELDS:
+                skipped.append(field)
+            elif {'siglay', 'siglev'}.intersection(dataset[field].dimensions):
+                selected.append(field)
+            else:
+                skipped.append(field)
+    if skipped:
+        warnings.warn(
+            f'Skipping fields without a vertical dimension in {plot_type}: '
+            f'{", ".join(skipped)}',
+            UserWarning,
+            stacklevel=3,
+        )
+    return selected
 
 
 def _validate_scalar_fields(fields):
@@ -237,18 +263,12 @@ def _validate_scalar_fields(fields):
         raise ValueError(f'Section velocity fields require section=...: {sorted(invalid)}')
 
 
-def _write_horizontal_movies(maker, options, *, callback, suffix, excluded=()):
-    """Select fields and hand each figure to the shared animation writer."""
+def _write_horizontal_movies(maker, options, *, callback, suffix):
+    """Hand each selected field to the shared animation writer."""
     name = options['mname'] or maker.M.casename
     count = len(options['time'])
-    selected = [field for field in options['var'] if field not in excluded]
-    skipped = [field for field in options['var'] if field in excluded]
-    if not selected:
-        raise ValueError(f'No plottable fields for this movie type: {skipped}')
-    if skipped:
-        warnings.warn(f'Skipping unsupported fields: {skipped}', UserWarning, stacklevel=2)
     output_paths = []
-    for field in selected:
+    for field in options['var']:
         maker.var = field
         maker.fig = make_horizontal_figure(maker.M, dpi=options['dpi'])
         maker._plot_axes = None
@@ -318,9 +338,10 @@ def section_movie(**kwargs):
     '''
     Plot movies from cross-sections
     '''
+    selected = _select_vertical_fields(kwargs, 'vertical section movies', section=True)
+    if not selected:
+        return []
     print('\nCreate the section movie')
-    if not any(field != 'zeta' for field in kwargs['var']):
-        raise ValueError('No plottable section fields: zeta is not a section field')
 
     # Find grid info
     print('- Get grid info, section points and triangulation')
@@ -360,18 +381,11 @@ def section_movie(**kwargs):
     # The vertical movie maker only needs to be aware of the cropped grid
     mmaker.M = C
     mmaker.velocity_coordinates = kwargs.get('velocity_coordinates', 'east_north')
-    if any(f in SECTION_VELOCITY_FIELDS for f in kwargs['var']):
-        _set_section_velocity_colorbars(
-            mmaker, kwargs['var'], kwargs.get('section_vlim'),
-            kwargs.get('nlevels', 20)
-        )
+    _set_section_velocity_colorbars(
+        mmaker, selected, kwargs.get('section_vlim'), kwargs.get('nlevels', 20)
+    )
 
     print('\nMovie maker:')
-    selected = [field for field in kwargs['var'] if field != 'zeta']
-    if not selected:
-        raise ValueError('No plottable section fields: zeta is not a section field')
-    if len(selected) != len(kwargs['var']):
-        warnings.warn('Skipping zeta in vertical section movies', UserWarning, stacklevel=2)
     output_paths = []
     for field in selected:
         mmaker.var = field
@@ -430,10 +444,11 @@ def setup_colorbar(cb, var=None, nlevels=20):
             settings['cmap'] = cmo.cm.thermal
             settings['label'] = r'$^\circ$C'
         elif field == 'zeta':
-            settings['cmap'] = (
-                cmo.tools.crop(cmo.cm.balance, lo, hi, 0)
-                if lo < 0 < hi else cmo.cm.deep
-            )
+            if lo < 0 < hi:
+                settings['cmap'] = (cmo.cm.balance if lo == -hi
+                                    else cmo.tools.crop(cmo.cm.balance, lo, hi, 0))
+            else:
+                settings['cmap'] = cmo.cm.deep
         elif 'tracer' in field:
             settings['cmap'] = cmo.cm.dense
         elif field == 'vorticity':
